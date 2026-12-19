@@ -100,6 +100,21 @@ namespace rfb {
     // will be made once the data is available.
     void requestClipboard();
 
+    // requestClipboardHTML() is like requestClipboard(), but also asks
+    // for the HTML version of the clipboard if the client has one. It
+    // can be fetched with getClipboardHTML() once handleClipboardData()
+    // has been called.
+    void requestClipboardHTML();
+
+    // clipboardOffersHTML() returns whether the client has announced
+    // an HTML version of its current clipboard.
+    bool clipboardOffersHTML() const { return remoteClipboardOffersHTML; }
+
+    // getClipboardHTML() returns the HTML version of the client
+    // clipboard that came with the last handleClipboardData(), or
+    // nullptr if there was none.
+    const char* getClipboardHTML() const;
+
     // announceClipboard() informs the client of changes to the
     // clipboard on the server. The client may later request the
     // clipboard data via handleClipboardRequest().
@@ -309,6 +324,9 @@ namespace rfb {
 
     std::string clientClipboard;
     bool hasRemoteClipboard;
+    std::string clientClipboardHTML;
+    bool hasRemoteClipboardHTML;
+    bool remoteClipboardOffersHTML;
     bool hasLocalClipboard;
     bool unsolicitedClipboardAttempt;
   };

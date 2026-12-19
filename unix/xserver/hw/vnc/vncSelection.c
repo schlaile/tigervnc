@@ -44,6 +44,7 @@
 
 static Atom xaPRIMARY, xaCLIPBOARD;
 static Atom xaTARGETS, xaTIMESTAMP, xaSTRING, xaTEXT, xaUTF8_STRING;
+static Atom xaTEXT_HTML;
 
 static WindowPtr pWindow;
 static Window wid;
@@ -52,6 +53,11 @@ static Bool probing;
 static Atom activeSelection = None;
 
 static char* cachedData = NULL;
+/* HTML version of the remote clipboard; only meaningful once
+ * cachedHTMLKnown is set, as the client might not have one */
+static char* cachedHTML = NULL;
+static Bool cachedHTMLKnown = FALSE;
+static Bool htmlRequested = FALSE;
 
 struct VncDataTarget {
   ClientPtr client;
@@ -70,7 +76,7 @@ static int vncOwnSelection(Atom selection);
 static int vncConvertSelection(ClientPtr client, Atom selection,
                                Atom target, Atom property,
                                Window requestor, CARD32 time,
-                               const char* data);
+                               const char* data, const char* html);
 static int vncProcConvertSelection(ClientPtr client);
 static void vncSelectionRequest(Atom selection, Atom target);
 static int vncProcSendEvent(ClientPtr client);
@@ -92,6 +98,7 @@ void vncSelectionInit(void)
   xaSTRING = MakeAtom("STRING", 6, TRUE);
   xaTEXT = MakeAtom("TEXT", 4, TRUE);
   xaUTF8_STRING = MakeAtom("UTF8_STRING", 11, TRUE);
+  xaTEXT_HTML = MakeAtom("text/html", 9, TRUE);
 
   /* There are no hooks for when these are internal windows, so
    * override the relevant handlers. */
@@ -125,6 +132,10 @@ void vncHandleClipboardAnnounce(int available)
    * now stale */
   free(cachedData);
   cachedData = NULL;
+  free(cachedHTML);
+  cachedHTML = NULL;
+  cachedHTMLKnown = FALSE;
+  htmlRequested = FALSE;
 
   if (available) {
     int rc;
@@ -172,11 +183,26 @@ void vncHandleClipboardAnnounce(int available)
 void vncHandleClipboardData(const char* data)
 {
   struct VncDataTarget* next;
+  const char* html;
 
   LOG_DEBUG("Got remote clipboard data, sending to X11 clients");
 
   free(cachedData);
   cachedData = strdup(data);
+
+  html = vncGetClipboardHTML();
+  free(cachedHTML);
+  cachedHTML = NULL;
+  if (html != NULL) {
+    LOG_DEBUG("Remote clipboard data includes HTML (%d bytes)",
+              (int)strlen(html));
+    cachedHTML = strdup(html);
+    cachedHTMLKnown = TRUE;
+  } else if (htmlRequested) {
+    /* We asked, so the client has none */
+    cachedHTMLKnown = TRUE;
+  }
+  htmlRequested = FALSE;
 
   while (vncDataTargetHead != NULL) {
     int rc;
@@ -188,7 +214,7 @@ void vncHandleClipboardData(const char* data)
                              vncDataTargetHead->property,
                              vncDataTargetHead->requestor,
                              vncDataTargetHead->time,
-                             cachedData);
+                             cachedData, cachedHTML);
     if (rc != Success) {
       event.u.u.type = SelectionNotify;
       event.u.selectionNotify.time = vncDataTargetHead->time;
@@ -328,13 +354,24 @@ static void vncMaybeRequestCache(void)
 
   LOG_DEBUG("Requesting clipboard data from client for caching");
 
-  vncRequestClipboard();
+  if (vncClipboardOffersHTML()) {
+    htmlRequested = TRUE;
+    vncRequestClipboardHTML();
+  } else
+    vncRequestClipboard();
+}
+
+static Bool vncOffersHTML(void)
+{
+  if (cachedHTMLKnown)
+    return cachedHTML != NULL;
+  return vncClipboardOffersHTML();
 }
 
 static int vncConvertSelection(ClientPtr client, Atom selection,
                                Atom target, Atom property,
                                Window requestor, CARD32 time,
-                               const char* data)
+                               const char* data, const char* html)
 {
   Selection *pSel;
   WindowPtr pWin;
@@ -372,12 +409,16 @@ static int vncConvertSelection(ClientPtr client, Atom selection,
 
   if (target == xaTARGETS) {
     Atom targets[] = { xaTARGETS, xaTIMESTAMP,
-                       xaSTRING, xaTEXT, xaUTF8_STRING };
+                       xaSTRING, xaTEXT, xaUTF8_STRING,
+                       xaTEXT_HTML };
+    size_t count = sizeof(targets)/sizeof(targets[0]);
+
+    if (!vncOffersHTML())
+      count--;
 
     rc = dixChangeWindowProperty(serverClient, pWin, realProperty,
                                  XA_ATOM, 32, PropModeReplace,
-                                 sizeof(targets)/sizeof(targets[0]),
-                                 targets, TRUE);
+                                 count, targets, TRUE);
     if (rc != Success)
       return rc;
   } else if (target == xaTIMESTAMP) {
@@ -385,6 +426,43 @@ static int vncConvertSelection(ClientPtr client, Atom selection,
                                  XA_INTEGER, 32, PropModeReplace, 1,
                                  &pSel->lastTimeChanged.milliseconds,
                                  TRUE);
+    if (rc != Success)
+      return rc;
+  } else if (target == xaTEXT_HTML) {
+    if ((html == NULL) && !cachedHTMLKnown) {
+      struct VncDataTarget* vdt;
+
+      if (!vncClipboardOffersHTML())
+        return BadMatch;
+
+      vdt = calloc(1, sizeof(struct VncDataTarget));
+      if (vdt == NULL)
+        return BadAlloc;
+
+      vdt->client = client;
+      vdt->selection = selection;
+      vdt->target = target;
+      vdt->property = property;
+      vdt->requestor = requestor;
+      vdt->time = time;
+
+      vdt->next = vncDataTargetHead;
+      vncDataTargetHead = vdt;
+
+      LOG_DEBUG("Requesting HTML clipboard data from client");
+
+      htmlRequested = TRUE;
+      vncRequestClipboardHTML();
+
+      return Success;
+    }
+
+    if (html == NULL)
+      return BadMatch;
+
+    rc = dixChangeWindowProperty(serverClient, pWin, realProperty,
+                                 xaTEXT_HTML, 8, PropModeReplace,
+                                 strlen(html), html, TRUE);
     if (rc != Success)
       return rc;
   } else {
@@ -482,7 +560,7 @@ static int vncProcConvertSelection(ClientPtr client)
     rc = vncConvertSelection(client, stuff->selection,
                              stuff->target, stuff->property,
                              stuff->requestor, stuff->time,
-                             cachedData);
+                             cachedData, cachedHTML);
     if (rc != Success) {
       xEvent event;
 

@@ -88,6 +88,9 @@ namespace rfb {
     const PixelBuffer* getPixelBuffer() const override { return pb; }
 
     void requestClipboard() override;
+    void requestClipboardHTML() override;
+    bool clipboardOffersHTML() override;
+    const char* getClipboardHTML() override;
     void announceClipboard(bool available) override;
     void sendClipboardData(const char* data) override;
 

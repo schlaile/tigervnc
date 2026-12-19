@@ -65,6 +65,9 @@ public:
   void queueMsc(uint64_t id, uint64_t msc);
   void abortMsc(uint64_t id);
   void requestClipboard();
+  void requestClipboardHTML();
+  bool clipboardOffersHTML();
+  const char* getClipboardHTML();
   void announceClipboard(bool available);
   void sendClipboardData(const char* data);
   void bell();

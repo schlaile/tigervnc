@@ -66,6 +66,7 @@ SConnection::SConnection(network::Socket* s, AccessRights accessRights_)
     authFailureTimer(this, &SConnection::handleAuthFailureTimeout),
     state_(RFBSTATE_UNINITIALISED), preferredEncoding(encodingRaw),
     accessRights(accessRights_), hasRemoteClipboard(false),
+    hasRemoteClipboardHTML(false), remoteClipboardOffersHTML(false),
     hasLocalClipboard(false),
     unsolicitedClipboardAttempt(false)
 {
@@ -432,8 +433,9 @@ void SConnection::setEncodings(int nEncodings, const int32_t* encodings)
     writer()->writeExtendedMouseButtonsSupport();
 
   if (client.supportsEncoding(pseudoEncodingExtendedClipboard)) {
-    uint32_t sizes[] = { 0 };
+    uint32_t sizes[] = { 0, 0 };
     writer()->writeClipboardCaps(rfb::clipboardUTF8 |
+                                 rfb::clipboardHTML |
                                  rfb::clipboardRequest |
                                  rfb::clipboardPeek |
                                  rfb::clipboardNotify |
@@ -448,6 +450,9 @@ void SConnection::clientCutText(const char* str)
 
   clientClipboard = str;
   hasRemoteClipboard = true;
+  clientClipboardHTML.clear();
+  hasRemoteClipboardHTML = false;
+  remoteClipboardOffersHTML = false;
 
   if (!accessCheck(AccessCutText))
     return;
@@ -521,6 +526,10 @@ void SConnection::clipboardPeek()
 void SConnection::clipboardNotify(uint32_t flags)
 {
   hasRemoteClipboard = false;
+  clientClipboardHTML.clear();
+  hasRemoteClipboardHTML = false;
+  remoteClipboardOffersHTML = (flags & rfb::clipboardUTF8) &&
+                              (flags & rfb::clipboardHTML);
 
   if (flags & rfb::clipboardUTF8) {
     hasLocalClipboard = false;
@@ -551,6 +560,29 @@ void SConnection::clipboardProvide(uint32_t flags,
   }
   clientClipboard = core::convertLF((const char*)data[0], lengths[0]);
   hasRemoteClipboard = true;
+
+  clientClipboardHTML.clear();
+  hasRemoteClipboardHTML = false;
+  if (flags & rfb::clipboardHTML) {
+    // The data entries follow the order of the format bits
+    int index = 0;
+    for (int i = 0;i < 16;i++) {
+      if ((1 << i) == rfb::clipboardHTML)
+        break;
+      if (flags & (1 << i))
+        index++;
+    }
+
+    const char* html = (const char*)data[index];
+    size_t len = strnlen(html, lengths[index]);
+    if (!core::isValidUTF8(html, len)) {
+      vlog.error(_("Invalid UTF-8 sequence in HTML clipboard"));
+    } else {
+      clientClipboardHTML.assign(html, len);
+      hasRemoteClipboardHTML = true;
+      remoteClipboardOffersHTML = true;
+    }
+  }
 
   if (!accessCheck(AccessCutText))
     return;
@@ -701,6 +733,35 @@ void SConnection::requestClipboard()
   if (client.supportsEncoding(pseudoEncodingExtendedClipboard) &&
       (client.clipboardFlags() & rfb::clipboardRequest))
     writer()->writeClipboardRequest(rfb::clipboardUTF8);
+}
+
+void SConnection::requestClipboardHTML()
+{
+  if (!accessCheck(AccessCutText))
+    return;
+
+  if (!remoteClipboardOffersHTML ||
+      !client.supportsEncoding(pseudoEncodingExtendedClipboard) ||
+      !(client.clipboardFlags() & rfb::clipboardRequest) ||
+      !(client.clipboardFlags() & rfb::clipboardHTML)) {
+    requestClipboard();
+    return;
+  }
+
+  if (hasRemoteClipboard && hasRemoteClipboardHTML) {
+    handleClipboardData(clientClipboard.c_str());
+    return;
+  }
+
+  writer()->writeClipboardRequest(rfb::clipboardUTF8 |
+                                  rfb::clipboardHTML);
+}
+
+const char* SConnection::getClipboardHTML() const
+{
+  if (!hasRemoteClipboardHTML)
+    return nullptr;
+  return clientClipboardHTML.c_str();
 }
 
 void SConnection::announceClipboard(bool available)

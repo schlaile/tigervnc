@@ -104,6 +104,21 @@ namespace rfb {
     // available.
     virtual void requestClipboard() = 0;
 
+    // requestClipboardHTML() is like requestClipboard(), but also asks
+    // for the HTML version of the clipboard if the client has one.
+    // SDesktop::handleClipboardData() can then fetch it with
+    // getClipboardHTML().
+    virtual void requestClipboardHTML() = 0;
+
+    // clipboardOffersHTML() returns whether the client that owns the
+    // clipboard has announced an HTML version of it.
+    virtual bool clipboardOffersHTML() = 0;
+
+    // getClipboardHTML() returns the HTML version of the client
+    // clipboard that came with the last SDesktop::handleClipboardData(),
+    // or nullptr if there was none.
+    virtual const char* getClipboardHTML() = 0;
+
     // announceClipboard() informs all clients of changes to the
     // clipboard on the server. A client may later request the
     // clipboard data via SDesktop::handleClipboardRequest().

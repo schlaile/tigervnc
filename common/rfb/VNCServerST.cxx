@@ -401,6 +401,33 @@ void VNCServerST::requestClipboard()
   clipboardClient->requestClipboardOrClose();
 }
 
+void VNCServerST::requestClipboardHTML()
+{
+  if (!rfb::Server::acceptCutText)
+    return;
+
+  if (clipboardClient == nullptr) {
+    slog.debug("Got request for client clipboard but no client currently owns the clipboard");
+    return;
+  }
+
+  clipboardClient->requestClipboardHTMLOrClose();
+}
+
+bool VNCServerST::clipboardOffersHTML()
+{
+  if (!rfb::Server::acceptCutText || clipboardClient == nullptr)
+    return false;
+  return clipboardClient->clipboardOffersHTML();
+}
+
+const char* VNCServerST::getClipboardHTML()
+{
+  if (!rfb::Server::acceptCutText || clipboardClient == nullptr)
+    return nullptr;
+  return clipboardClient->getClipboardHTML();
+}
+
 void VNCServerST::announceClipboard(bool available)
 {
   std::list<VNCSConnectionST*>::iterator ci;

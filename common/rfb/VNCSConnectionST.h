@@ -80,6 +80,7 @@ namespace rfb {
     void setLEDStateOrClose(unsigned int state);
     void approveConnectionOrClose(bool accept, const char* reason);
     void requestClipboardOrClose();
+    void requestClipboardHTMLOrClose();
     void announceClipboardOrClose(bool available);
     void sendClipboardDataOrClose(const char* data);
     void desktopReadyOrClose();
@@ -116,6 +117,7 @@ namespace rfb {
   private:
     using SConnection::approveConnection;
     using SConnection::requestClipboard;
+    using SConnection::requestClipboardHTML;
     using SConnection::announceClipboard;
     using SConnection::sendClipboardData;
 

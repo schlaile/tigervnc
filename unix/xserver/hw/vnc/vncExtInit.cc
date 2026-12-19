@@ -337,6 +337,31 @@ void vncRequestClipboard(void)
     desktop[scr]->requestClipboard();
 }
 
+void vncRequestClipboardHTML(void)
+{
+  for (int scr = 0; scr < vncGetScreenCount(); scr++)
+    desktop[scr]->requestClipboardHTML();
+}
+
+int vncClipboardOffersHTML(void)
+{
+  for (int scr = 0; scr < vncGetScreenCount(); scr++) {
+    if (desktop[scr]->clipboardOffersHTML())
+      return 1;
+  }
+  return 0;
+}
+
+const char* vncGetClipboardHTML(void)
+{
+  for (int scr = 0; scr < vncGetScreenCount(); scr++) {
+    const char* html = desktop[scr]->getClipboardHTML();
+    if (html != nullptr)
+      return html;
+  }
+  return nullptr;
+}
+
 void vncAnnounceClipboard(int available)
 {
   for (int scr = 0; scr < vncGetScreenCount(); scr++)

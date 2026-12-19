@@ -106,13 +106,27 @@ namespace rfb {
 
     // announceClipboard() informs the server of changes to the
     // clipboard on the client. The server may later request the
-    // clipboard data via handleClipboardRequest().
-    void announceClipboard(bool available);
+    // clipboard data via handleClipboardRequest(). Set html if the
+    // clipboard also has an HTML version that can be passed to
+    // sendClipboardData().
+    void announceClipboard(bool available, bool html = false);
 
     // sendClipboardData() transfers the clipboard data to the server
     // and should be called whenever the server has requested the
-    // clipboard via handleClipboardRequest().
-    void sendClipboardData(const char* data);
+    // clipboard via handleClipboardRequest(). html is the optional
+    // HTML version of the same clipboard, it is only sent if the
+    // server asked for it (see clipboardHTMLRequested()).
+    void sendClipboardData(const char* data, const char* html = nullptr);
+
+    // clipboardHTMLRequested() returns whether the server asked for the
+    // HTML version of the clipboard in its current request, so that the
+    // client only fetches it from the system when needed.
+    bool clipboardHTMLRequested() const { return htmlClipboardRequested; }
+
+  private:
+    uint32_t localClipboardFormats() const;
+
+  public:
 
     // sendKeyPress()/sendKeyRelease() send keyboard events to the
     // server
@@ -372,6 +386,8 @@ namespace rfb {
     bool hasRemoteClipboard;
     bool hasLocalClipboard;
     bool unsolicitedClipboardAttempt;
+    bool localClipboardHasHTML;
+    bool htmlClipboardRequested;
 
     bool audioRequested;
 

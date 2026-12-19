@@ -201,6 +201,25 @@ void XserverDesktop::requestClipboard()
   }
 }
 
+void XserverDesktop::requestClipboardHTML()
+{
+  try {
+    server->requestClipboardHTML();
+  } catch (std::exception& e) {
+    vlog.error("XserverDesktop::requestClipboardHTML: %s",e.what());
+  }
+}
+
+bool XserverDesktop::clipboardOffersHTML()
+{
+  return server->clipboardOffersHTML();
+}
+
+const char* XserverDesktop::getClipboardHTML()
+{
+  return server->getClipboardHTML();
+}
+
 void XserverDesktop::announceClipboard(bool available)
 {
   try {

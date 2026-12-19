@@ -85,7 +85,8 @@ CConnection::CConnection()
     forceNonincremental(true),
     framebuffer(nullptr), decoder(this),
     hasRemoteClipboard(false), hasLocalClipboard(false),
-    audioRequested(false)
+    unsolicitedClipboardAttempt(false), localClipboardHasHTML(false),
+    htmlClipboardRequested(false), audioRequested(false)
 {
 }
 
@@ -701,7 +702,7 @@ void CConnection::setLEDState(unsigned int state)
 void CConnection::clipboardCaps(uint32_t flags, const uint32_t* lengths)
 {
   int i;
-  uint32_t sizes[] = { 0 };
+  uint32_t sizes[] = { 0, 0 };
 
   vlog.debug("Got server clipboard capabilities:");
   for (i = 0;i < 16;i++) {
@@ -741,6 +742,7 @@ void CConnection::clipboardCaps(uint32_t flags, const uint32_t* lengths)
   server.setClipboardCaps(flags, lengths);
 
   writer()->writeClipboardCaps(rfb::clipboardUTF8 |
+                               rfb::clipboardHTML |
                                rfb::clipboardRequest |
                                rfb::clipboardPeek |
                                rfb::clipboardNotify |
@@ -758,13 +760,29 @@ void CConnection::clipboardRequest(uint32_t flags)
     vlog.debug("Ignoring unexpected clipboard request");
     return;
   }
+  htmlClipboardRequested = (flags & rfb::clipboardHTML) &&
+                           localClipboardHasHTML;
   handleClipboardRequest();
 }
 
 void CConnection::clipboardPeek()
 {
   if (server.clipboardFlags() & rfb::clipboardNotify)
-    writer()->writeClipboardNotify(hasLocalClipboard ? rfb::clipboardUTF8 : 0);
+    writer()->writeClipboardNotify(localClipboardFormats());
+}
+
+uint32_t CConnection::localClipboardFormats() const
+{
+  uint32_t formats;
+
+  if (!hasLocalClipboard)
+    return 0;
+
+  formats = rfb::clipboardUTF8;
+  if (localClipboardHasHTML && (server.clipboardFlags() & rfb::clipboardHTML))
+    formats |= rfb::clipboardHTML;
+
+  return formats;
 }
 
 void CConnection::clipboardNotify(uint32_t flags)
@@ -845,9 +863,11 @@ void CConnection::requestClipboard()
     writer()->writeClipboardRequest(rfb::clipboardUTF8);
 }
 
-void CConnection::announceClipboard(bool available)
+void CConnection::announceClipboard(bool available, bool html)
 {
   hasLocalClipboard = available;
+  localClipboardHasHTML = available && html;
+  htmlClipboardRequested = false;
   unsolicitedClipboardAttempt = false;
 
   // Attempt an unsolicited transfer?
@@ -861,7 +881,7 @@ void CConnection::announceClipboard(bool available)
   }
 
   if (server.clipboardFlags() & rfb::clipboardNotify) {
-    writer()->writeClipboardNotify(available ? rfb::clipboardUTF8 : 0);
+    writer()->writeClipboardNotify(localClipboardFormats());
     return;
   }
 
@@ -869,25 +889,42 @@ void CConnection::announceClipboard(bool available)
     handleClipboardRequest();
 }
 
-void CConnection::sendClipboardData(const char* data)
+void CConnection::sendClipboardData(const char* data, const char* html)
 {
   if (server.clipboardFlags() & rfb::clipboardProvide) {
     // FIXME: This conversion magic should be in CMsgWriter
     std::string filtered(core::convertCRLF(data));
-    size_t sizes[1] = { filtered.size() + 1 };
-    const uint8_t* datas[1] = { (const uint8_t*)filtered.c_str() };
+    size_t sizes[2] = { filtered.size() + 1, 0 };
+    const uint8_t* datas[2] = { (const uint8_t*)filtered.c_str(), nullptr };
+    uint32_t formats = rfb::clipboardUTF8;
 
     if (unsolicitedClipboardAttempt) {
       unsolicitedClipboardAttempt = false;
       if (sizes[0] > server.clipboardSize(rfb::clipboardUTF8)) {
         vlog.debug("Clipboard was too large for unsolicited clipboard transfer");
         if (server.clipboardFlags() & rfb::clipboardNotify)
-          writer()->writeClipboardNotify(rfb::clipboardUTF8);
+          writer()->writeClipboardNotify(localClipboardFormats());
         return;
+      }
+      // The HTML version is left for an explicit request
+      html = nullptr;
+    } else if (!htmlClipboardRequested) {
+      html = nullptr;
+    }
+    htmlClipboardRequested = false;
+
+    if ((html != nullptr) &&
+        (server.clipboardFlags() & rfb::clipboardHTML)) {
+      if (!core::isValidUTF8(html, strlen(html))) {
+        vlog.error(_("Invalid UTF-8 sequence in HTML clipboard"));
+      } else {
+        sizes[1] = strlen(html) + 1;
+        datas[1] = (const uint8_t*)html;
+        formats |= rfb::clipboardHTML;
       }
     }
 
-    writer()->writeClipboardProvide(rfb::clipboardUTF8, sizes, datas);
+    writer()->writeClipboardProvide(formats, sizes, datas);
   } else {
     writer()->writeClientCutText(data);
   }

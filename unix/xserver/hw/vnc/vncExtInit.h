@@ -54,6 +54,9 @@ int vncGetSendPrimary(void);
 void vncUpdateDesktopName(void);
 
 void vncRequestClipboard(void);
+void vncRequestClipboardHTML(void);
+int vncClipboardOffersHTML(void);
+const char* vncGetClipboardHTML(void);
 void vncAnnounceClipboard(int available);
 void vncSendClipboardData(const char* data);
 

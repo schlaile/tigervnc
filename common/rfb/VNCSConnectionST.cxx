@@ -335,6 +335,16 @@ void VNCSConnectionST::requestClipboardOrClose()
   }
 }
 
+void VNCSConnectionST::requestClipboardHTMLOrClose()
+{
+  try {
+    if (state() != RFBSTATE_NORMAL) return;
+    requestClipboardHTML();
+  } catch(std::exception& e) {
+    close(e.what());
+  }
+}
+
 void VNCSConnectionST::announceClipboardOrClose(bool available)
 {
   try {
