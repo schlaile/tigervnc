@@ -34,10 +34,4 @@ bool clipboard_has_html();
 // as a UTF-8 HTML document. Returns false if there is none.
 bool clipboard_get_html(std::string* html);
 
-// clipboard_extract_cf_html() returns the HTML part of the Windows
-// "HTML Format" clipboard data (the part after its offset header).
-// Exposed for tests.
-bool clipboard_extract_cf_html(const char* data, size_t len,
-                               std::string* html);
-
 #endif

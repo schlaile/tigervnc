@@ -19,6 +19,10 @@ add_executable(configargs configargs.cxx)
 target_link_libraries(configargs PRIVATE rfb GTest::gtest_main)
 gtest_discover_tests(configargs)
 
+add_executable(cfhtml cfhtml.cxx ../../vncviewer/cfhtml.cxx)
+target_link_libraries(cfhtml PRIVATE GTest::gtest_main)
+gtest_discover_tests(cfhtml)
+
 add_executable(conv conv.cxx)
 target_link_libraries(conv PRIVATE rfb GTest::gtest_main)
 gtest_discover_tests(conv)

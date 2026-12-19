@@ -27,6 +27,7 @@
 #include <core/string.h>
 
 #include "clipboardhtml.h"
+#include "cfhtml.h"
 
 #if defined(WIN32)
 #include <windows.h>
@@ -45,60 +46,6 @@ static core::LogWriter vlog("ClipboardHTML");
 // Upper limit for the HTML version; a large spreadsheet range is a few
 // megabytes, anything beyond is left to the plain text
 static const size_t maxHTMLSize = 32 * 1024 * 1024;
-
-static bool get_header_value(const char* data, size_t len,
-                             const char* name, long* value)
-{
-  const char* end = data + len;
-  size_t nlen = strlen(name);
-
-  for (const char* p = data; p + nlen < end; p++) {
-    // The header ends where the HTML starts
-    if (*p == '<')
-      return false;
-    if ((p == data || p[-1] == '\n') && strncmp(p, name, nlen) == 0 &&
-        p[nlen] == ':') {
-      char* stop;
-      std::string num(p + nlen + 1,
-                      std::min((size_t)(end - (p + nlen + 1)), (size_t)20));
-      *value = strtol(num.c_str(), &stop, 10);
-      return stop != num.c_str();
-    }
-  }
-
-  return false;
-}
-
-bool clipboard_extract_cf_html(const char* data, size_t len,
-                               std::string* html)
-{
-  long start, stop;
-
-  // Prefer the whole document, as consumers on the other side expect
-  // one, but StartHTML may be -1 (only a fragment is given)
-  if (!get_header_value(data, len, "StartHTML", &start) ||
-      !get_header_value(data, len, "EndHTML", &stop) ||
-      start < 0 || stop < 0) {
-    if (!get_header_value(data, len, "StartFragment", &start) ||
-        !get_header_value(data, len, "EndFragment", &stop))
-      return false;
-  }
-
-  // EndHTML is sometimes past the data or zero; then use all of it
-  if ((size_t)stop > len || stop <= start)
-    stop = len;
-  if (start < 0 || (size_t)start >= len)
-    return false;
-
-  html->assign(data + start, stop - start);
-
-  // Some applications include the terminating NUL in the offsets
-  size_t nul = html->find('\0');
-  if (nul != std::string::npos)
-    html->resize(nul);
-
-  return !html->empty();
-}
 
 #if defined(WIN32)
 
