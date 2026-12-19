@@ -819,3 +819,15 @@
  
  // vncExtInit.cc
  extern void* vncFbptr[];
+--- a/common/rfb/ConnParams.cxx
++++ b/common/rfb/ConnParams.cxx
+@@ -183,5 +183,9 @@ void ConnParams::setEncodings(int nEncod
+ 
+     if (encodings[i] > 0)
+       encodings_.insert(encodings[i]);
++    // Negative like all newer pseudo-encodings, but asked for with
++    // supportsEncoding()
++    else if (encodings[i] == pseudoEncodingExtendedClipboard)
++      encodings_.insert(encodings[i]);
+   }
+ }
