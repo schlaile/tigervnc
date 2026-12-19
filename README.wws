@@ -9,6 +9,10 @@ TigerVNC master no longer supports):
                                                 (client-cert)
   debian/patches/wws-device-link.patch          VNC Device Link, server
                                                 side (device-link)
+  debian/patches/wws-clipboard-html.patch       HTML clipboard from viewers
+                                                (clipboard-html, receiving
+                                                side of the extended
+                                                clipboard from 1.10)
 
 This is the only stretch branch: every feature's backport goes here as a
 patch of its own (quilt, QUILT_PATCHES=debian/patches; unapply all before

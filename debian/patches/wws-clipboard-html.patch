@@ -1,0 +1,821 @@
+--- a/common/rfb/InputHandler.h
++++ b/common/rfb/InputHandler.h
+@@ -34,6 +34,10 @@ namespace rfb {
+     virtual void keyEvent(rdr::U32 key, bool down) {}
+     virtual void pointerEvent(const Point& pos, int buttonMask) {}
+     virtual void clientCutText(const char* str, int len) {}
++    // clientCutHTML() is called right before clientCutText() with the
++    // HTML version of the client clipboard (UTF-8), or NULL if the
++    // client sent none (WWS backport of the extended clipboard)
++    virtual void clientCutHTML(const char* html, int len) {}
+   };
+ 
+ }
+--- a/common/rfb/SMsgHandler.cxx
++++ b/common/rfb/SMsgHandler.cxx
+@@ -43,12 +43,14 @@ void SMsgHandler::setPixelFormat(const P
+ void SMsgHandler::setEncodings(int nEncodings, const rdr::S32* encodings)
+ {
+   bool firstFence, firstContinuousUpdates, firstDesktopEndpoint;
+-  bool firstDeviceLink;
++  bool firstDeviceLink, firstExtendedClipboard;
+ 
+   firstFence = !cp.supportsFence;
+   firstContinuousUpdates = !cp.supportsContinuousUpdates;
+   firstDesktopEndpoint = !cp.supportsEncoding(pseudoEncodingDesktopEndpoint);
+   firstDeviceLink = !cp.supportsEncoding(pseudoEncodingDeviceLink);
++  firstExtendedClipboard =
++    !cp.supportsEncoding(pseudoEncodingExtendedClipboard);
+ 
+   cp.setEncodings(nEncodings, encodings);
+ 
+@@ -62,6 +64,9 @@ void SMsgHandler::setEncodings(int nEnco
+     supportsDesktopEndpoint();
+   if (cp.supportsEncoding(pseudoEncodingDeviceLink) && firstDeviceLink)
+     supportsDeviceLink();
++  if (cp.supportsEncoding(pseudoEncodingExtendedClipboard) &&
++      firstExtendedClipboard)
++    supportsExtendedClipboard();
+ }
+ 
+ void SMsgHandler::supportsLocalCursor()
+--- a/common/rfb/SMsgHandler.h
++++ b/common/rfb/SMsgHandler.h
+@@ -84,6 +84,18 @@ namespace rfb {
+     // this point if the server offers them.
+     virtual void supportsDeviceLink();
+ 
++    // Extended clipboard (backported from TigerVNC 1.10, client to
++    // server only). supportsExtendedClipboard() is called the first
++    // time the client announces it; the server's capabilities should
++    // be sent then.
++    virtual void supportsExtendedClipboard() {}
++    virtual void clipboardCaps(rdr::U32 /*flags*/,
++                               const rdr::U32* /*lengths*/) {}
++    virtual void clipboardNotify(rdr::U32 /*flags*/) {}
++    // text is UTF-8 with CRLF line endings, html UTF-8 or NULL
++    virtual void clipboardProvide(const char* /*text*/,
++                                  const char* /*html*/) {}
++
+     // handleDeviceLink() is called for every DeviceLink message
+     virtual void handleDeviceLink(rdr::U8 subtype, rdr::U16 channel,
+                                   const rdr::U8* data, size_t len);
+--- a/common/rfb/SMsgReader.cxx
++++ b/common/rfb/SMsgReader.cxx
+@@ -25,6 +25,9 @@
+ #include <rfb/util.h>
+ #include <rfb/SMsgHandler.h>
+ #include <rfb/SMsgReader.h>
++#include <rfb/clipboardTypes.h>
++#include <rdr/MemInStream.h>
++#include <rdr/ZlibInStream.h>
+ #include <rfb/DesktopEndpoint.h>
+ #include <rfb/Configuration.h>
+ #include <rfb/LogWriter.h>
+@@ -93,6 +96,115 @@ void SMsgReader::readMsg()
+   }
+ }
+ 
++// Extended clipboard, backported from TigerVNC 1.10. Only what a
++// server needs for the client to server direction: capabilities,
++// notifications and the provided data; requests and peeks are skipped.
++void SMsgReader::readExtendedClipboard(rdr::S32 slen)
++{
++  // The compressed data may hold a large HTML version of the clipboard
++  static const rdr::U32 maxHTML = 32 * 1024 * 1024;
++  rdr::U32 len, flags, action;
++
++  if (slen == (rdr::S32)0x80000000)
++    throw Exception("Invalid extended clipboard message");
++  len = -slen;
++  if (len < 4)
++    throw Exception("Invalid extended clipboard message");
++  if (len > maxHTML + 64 * 1024) {
++    vlog.error("Extended clipboard message too long (%u bytes) - ignoring",
++               (unsigned)len);
++    is->skip(len);
++    return;
++  }
++
++  flags = is->readU32();
++  action = flags & clipboardActionMask;
++
++  if (action & clipboardCaps) {
++    int i;
++    size_t num;
++    rdr::U32 lengths[16];
++
++    num = 0;
++    for (i = 0;i < 16;i++) {
++      if (flags & (1 << i))
++        num++;
++    }
++
++    if (len < 4 + 4*num)
++      throw Exception("Invalid extended clipboard message");
++
++    num = 0;
++    for (i = 0;i < 16;i++) {
++      if (flags & (1 << i))
++        lengths[num++] = is->readU32();
++    }
++    is->skip(len - 4 - 4*num);
++
++    handler->clipboardCaps(flags, lengths);
++  } else if (action == clipboardProvide) {
++    std::vector<rdr::U8> zdata(len - 4);
++    std::vector<char> text, html;
++    bool haveText = false, haveHTML = false;
++    int i;
++
++    if (!zdata.empty())
++      is->readBytes(&zdata[0], zdata.size());
++
++    rdr::MemInStream mis(zdata.empty() ? NULL : &zdata[0], zdata.size());
++    rdr::ZlibInStream zis;
++    zis.setUnderlying(&mis, zdata.size());
++
++    try {
++      for (i = 0;i < 16;i++) {
++        rdr::U32 flen;
++        rdr::U32 limit = (1 << i) == clipboardHTML ?
++                         maxHTML : (rdr::U32)maxCutText;
++
++        if (!(flags & (1 << i)))
++          continue;
++
++        flen = zis.readU32();
++        if (flen > limit) {
++          vlog.error("Clipboard format 0x%x too large (%u bytes)",
++                     1 << i, (unsigned)flen);
++          // The formats after it cannot be read without reading it
++          break;
++        }
++
++        std::vector<char> buf(flen + 1);
++        if (flen > 0)
++          zis.readBytes(&buf[0], flen);
++        buf[flen] = 0;
++
++        if ((1 << i) == clipboardUTF8) {
++          text.swap(buf);
++          haveText = true;
++        } else if ((1 << i) == clipboardHTML) {
++          html.swap(buf);
++          haveHTML = true;
++        }
++      }
++    } catch (rdr::EndOfStream&) {
++      throw Exception("Invalid extended clipboard message");
++    }
++
++    if (!haveText) {
++      vlog.debug("Ignoring clipboard provide without text");
++      return;
++    }
++
++    handler->clipboardProvide(&text[0], haveHTML ? &html[0] : NULL);
++  } else if (action == clipboardNotify) {
++    is->skip(len - 4);
++    handler->clipboardNotify(flags);
++  } else {
++    // Request and peek: this server never provides through the
++    // extended clipboard, it still uses ServerCutText
++    is->skip(len - 4);
++  }
++}
++
+ void SMsgReader::readSetPixelFormat()
+ {
+   is->skip(3);
+@@ -251,7 +363,9 @@ void SMsgReader::readClientCutText()
+   is->skip(3);
+   int len = is->readU32();
+   if (len < 0) {
+-    throw Exception("Cut text too long.");
++    // A negative length marks an extended clipboard message
++    readExtendedClipboard(len);
++    return;
+   }
+   if (len > maxCutText) {
+     is->skip(len);
+--- a/common/rfb/SMsgReader.h
++++ b/common/rfb/SMsgReader.h
+@@ -56,6 +56,7 @@ namespace rfb {
+     void readKeyEvent();
+     void readPointerEvent();
+     void readClientCutText();
++    void readExtendedClipboard(rdr::S32 len);
+ 
+     SMsgHandler* handler;
+     rdr::InStream* is;
+--- a/common/rfb/SMsgWriter.cxx
++++ b/common/rfb/SMsgWriter.cxx
+@@ -27,6 +27,7 @@
+ #include <rfb/UpdateTracker.h>
+ #include <rfb/Encoder.h>
+ #include <rfb/SMsgWriter.h>
++#include <rfb/clipboardTypes.h>
+ #include <rfb/LogWriter.h>
+ 
+ using namespace rfb;
+@@ -86,6 +87,40 @@ void SMsgWriter::writeServerCutText(cons
+   endMsg();
+ }
+ 
++void SMsgWriter::writeClipboardCaps(rdr::U32 caps, const rdr::U32* lengths)
++{
++  size_t i, count;
++
++  count = 0;
++  for (i = 0;i < 16;i++) {
++    if (caps & (1 << i))
++      count++;
++  }
++
++  startMsg(msgTypeServerCutText);
++  os->pad(3);
++  os->writeS32(-(4 + 4 * count));
++
++  os->writeU32(caps | clipboardCaps);
++
++  count = 0;
++  for (i = 0;i < 16;i++) {
++    if (caps & (1 << i))
++      os->writeU32(lengths[count++]);
++  }
++
++  endMsg();
++}
++
++void SMsgWriter::writeClipboardRequest(rdr::U32 flags)
++{
++  startMsg(msgTypeServerCutText);
++  os->pad(3);
++  os->writeS32(-4);
++  os->writeU32(flags | clipboardRequest);
++  endMsg();
++}
++
+ void SMsgWriter::writeFence(rdr::U32 flags, unsigned len, const char data[])
+ {
+   if (!cp->supportsFence)
+--- a/common/rfb/SMsgWriter.h
++++ b/common/rfb/SMsgWriter.h
+@@ -58,6 +58,10 @@ namespace rfb {
+     void writeBell();
+     void writeServerCutText(const char* str, int len);
+ 
++    // Extended clipboard (backported, client to server only)
++    void writeClipboardCaps(rdr::U32 caps, const rdr::U32* lengths);
++    void writeClipboardRequest(rdr::U32 flags);
++
+     // writeFence() sends a new fence request or response to the client.
+     void writeFence(rdr::U32 flags, unsigned len, const char data[]);
+ 
+--- a/common/rfb/VNCSConnectionST.cxx
++++ b/common/rfb/VNCSConnectionST.cxx
+@@ -32,6 +32,10 @@
+ 
+ #include <network/TcpSocket.h>
+ #include <rfb/VNCSConnectionST.h>
++#include <rfb/clipboardTypes.h>
++
++#include <string>
++#include <string.h>
+ #include <rfb/LogWriter.h>
+ #include <rfb/Security.h>
+ #include <rfb/screenTypes.h>
+@@ -615,9 +619,83 @@ void VNCSConnectionST::clientCutText(con
+ {
+   if (!(accessRights & AccessCutText)) return;
+   if (!rfb::Server::acceptCutText) return;
++  server->desktop->clientCutHTML(NULL, 0);
+   server->desktop->clientCutText(str, len);
+ }
+ 
++// Extended clipboard, client to server only: the server announces text
++// and HTML as "notify only" and requests both as soon as the client
++// notifies a change, so that the desktop gets the clipboard pushed as
++// before. Server to client still uses ServerCutText.
++void VNCSConnectionST::supportsExtendedClipboard()
++{
++  rdr::U32 sizes[] = { 0, 0 };
++
++  // The constants need the namespace: the handler methods of the same
++  // name hide them here
++  writer()->writeClipboardCaps(rfb::clipboardUTF8 | rfb::clipboardHTML |
++                               rfb::clipboardNotify | rfb::clipboardProvide,
++                               sizes);
++}
++
++void VNCSConnectionST::clipboardNotify(rdr::U32 flags)
++{
++  if (!(accessRights & AccessCutText)) return;
++  if (!rfb::Server::acceptCutText) return;
++  if (!(flags & rfb::clipboardUTF8))
++    return;
++  writer()->writeClipboardRequest(rfb::clipboardUTF8 |
++                                  (flags & rfb::clipboardHTML));
++}
++
++// The desktop of 1.7 expects Latin-1 with LF line endings
++static std::string clipboardToLatin1(const char* utf8)
++{
++  std::string out;
++  const unsigned char* p = (const unsigned char*)utf8;
++
++  while (*p) {
++    unsigned ucs;
++    int extra;
++
++    if (*p < 0x80) {
++      ucs = *p; extra = 0;
++    } else if ((*p & 0xe0) == 0xc0) {
++      ucs = *p & 0x1f; extra = 1;
++    } else if ((*p & 0xf0) == 0xe0) {
++      ucs = *p & 0x0f; extra = 2;
++    } else if ((*p & 0xf8) == 0xf0) {
++      ucs = *p & 0x07; extra = 3;
++    } else {
++      ucs = '?'; extra = 0;
++    }
++    p++;
++    while (extra > 0 && (*p & 0xc0) == 0x80) {
++      ucs = (ucs << 6) | (*p & 0x3f);
++      p++; extra--;
++    }
++    if (extra > 0)
++      ucs = '?';
++
++    if (ucs == '\r' && *p == '\n')
++      continue;
++    out += (char)(ucs <= 0xff ? ucs : '?');
++  }
++
++  return out;
++}
++
++void VNCSConnectionST::clipboardProvide(const char* text, const char* html)
++{
++  if (!(accessRights & AccessCutText)) return;
++  if (!rfb::Server::acceptCutText) return;
++
++  std::string latin1(clipboardToLatin1(text));
++
++  server->desktop->clientCutHTML(html, html ? strlen(html) : 0);
++  server->desktop->clientCutText(latin1.c_str(), latin1.size());
++}
++
+ void VNCSConnectionST::framebufferUpdateRequest(const Rect& r,bool incremental)
+ {
+   Rect safeRect;
+--- a/common/rfb/VNCSConnectionST.h
++++ b/common/rfb/VNCSConnectionST.h
+@@ -160,6 +160,9 @@ namespace rfb {
+     virtual void supportsLocalCursor();
+     virtual void supportsDesktopEndpoint();
+     virtual void supportsDeviceLink();
++    virtual void supportsExtendedClipboard();
++    virtual void clipboardNotify(rdr::U32 flags);
++    virtual void clipboardProvide(const char* text, const char* html);
+     virtual void endpointTunnel(rdr::U8 subtype, rdr::U16 channel,
+                                 const rdr::U8* data, size_t len);
+     virtual void handleDeviceLink(rdr::U8 subtype, rdr::U16 channel,
+--- /dev/null
++++ b/common/rfb/clipboardTypes.h
+@@ -0,0 +1,42 @@
++/* Copyright 2019 Pierre Ossman for Cendio AB
++ *
++ * This is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ *
++ * This software is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this software; if not, write to the Free Software
++ * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307,
++ * USA.
++ */
++// Backported from TigerVNC 1.10 for the extended clipboard (WWS)
++#ifndef __RFB_CLIPBOARDTYPES_H__
++#define __RFB_CLIPBOARDTYPES_H__
++
++namespace rfb {
++
++  // Formats
++  const unsigned int clipboardUTF8 = 1 << 0;
++  const unsigned int clipboardRTF = 1 << 1;
++  const unsigned int clipboardHTML = 1 << 2;
++  const unsigned int clipboardDIB = 1 << 3;
++  const unsigned int clipboardFiles = 1 << 4;
++
++  const unsigned int clipboardFormatMask = 0x0000ffff;
++
++  // Actions
++  const unsigned int clipboardCaps = 1 << 24;
++  const unsigned int clipboardRequest = 1 << 25;
++  const unsigned int clipboardPeek = 1 << 26;
++  const unsigned int clipboardNotify = 1 << 27;
++  const unsigned int clipboardProvide = 1 << 28;
++
++  const unsigned int clipboardActionMask = 0xff000000;
++}
++#endif
+--- a/common/rfb/encodings.h
++++ b/common/rfb/encodings.h
+@@ -64,6 +64,9 @@ namespace rfb {
+   // registered
+   const int pseudoEncodingDeviceLink = 0x44564C31;
+ 
++  // Extended clipboard (backported from TigerVNC 1.10)
++  const int pseudoEncodingExtendedClipboard = 0xc0a1e5ce;
++
+   int encodingNum(const char* name);
+   const char* encodingName(int num);
+ }
+--- a/unix/tx/TXWindow.cxx
++++ b/unix/tx/TXWindow.cxx
+@@ -31,7 +31,7 @@ std::list<TXWindow*> windows;
+ Atom wmProtocols, wmDeleteWindow, wmTakeFocus;
+ Atom xaTIMESTAMP, xaTARGETS, xaSELECTION_TIME, xaSELECTION_STRING;
+ Atom xaCLIPBOARD;
+-Atom xaTEXT, xaCOMPOUND_TEXT, xaUTF8_STRING;
++Atom xaTEXT, xaCOMPOUND_TEXT, xaUTF8_STRING, xaTEXT_HTML;
+ unsigned long TXWindow::black, TXWindow::white;
+ unsigned long TXWindow::defaultFg, TXWindow::defaultBg;
+ unsigned long TXWindow::lightBg, TXWindow::darkBg;
+@@ -63,6 +63,7 @@ void TXWindow::init(Display* dpy, const
+   xaTEXT = XInternAtom(dpy, "TEXT", False);
+   xaCOMPOUND_TEXT = XInternAtom(dpy, "COMPOUND_TEXT", False);
+   xaUTF8_STRING = XInternAtom(dpy, "UTF8_STRING", False);
++  xaTEXT_HTML = XInternAtom(dpy, "text/html", False);
+   XColor cols[6];
+   cols[0].red = cols[0].green = cols[0].blue = 0x0000;
+   cols[1].red = cols[1].green = cols[1].blue = 0xbbbb;
+@@ -469,22 +470,28 @@ void TXWindow::handleXEvent(XEvent* ev)
+         if (se.target == xaTARGETS) {
+           // older toolkits (GTK 1.2) ask COMPOUND_TEXT, newer ones
+           // (GTK 3, WebKit) UTF8_STRING; STRING alone is not enough
+-          Atom targets[6];
++          Atom targets[7];
++          int ntargets = 6;
+           targets[0] = xaTARGETS;
+           targets[1] = xaTIMESTAMP;
+           targets[2] = xaUTF8_STRING;
+           targets[3] = xaCOMPOUND_TEXT;
+           targets[4] = xaTEXT;
+           targets[5] = XA_STRING;
++          if (selectionExtraTarget() != None)
++            targets[ntargets++] = selectionExtraTarget();
+           XChangeProperty(dpy, se.requestor, se.property, XA_ATOM, 32,
+-                          PropModeReplace, (unsigned char*)targets, 6);
++                          PropModeReplace, (unsigned char*)targets,
++                          ntargets);
+         } else if (se.target == xaTIMESTAMP) {
+           rdr::U32 t = selectionOwnTime[se.selection];
+           XChangeProperty(dpy, se.requestor, se.property, XA_INTEGER, 32,
+                           PropModeReplace, (unsigned char*)&t, 1);
+         } else if (se.target == XA_STRING || se.target == xaTEXT ||
+                    se.target == xaCOMPOUND_TEXT ||
+-                   se.target == xaUTF8_STRING) {
++                   se.target == xaUTF8_STRING ||
++                   (se.target != None &&
++                    se.target == selectionExtraTarget())) {
+           if (!selectionRequest(se.requestor, se.selection, se.property,
+                                 se.target))
+             se.property = None;
+--- a/unix/tx/TXWindow.h
++++ b/unix/tx/TXWindow.h
+@@ -162,6 +162,11 @@ public:
+   virtual bool selectionRequest(Window requestor, Atom selection,
+                                 Atom property, Atom target);
+ 
++  // selectionExtraTarget() names one more target to offer in TARGETS
++  // besides the text ones (e.g. text/html), or None; a request for it
++  // goes to selectionRequest() with the target.
++  virtual Atom selectionExtraTarget() { return None; }
++
+   // Static methods
+ 
+   // init() must be called before any other tx methods.
+@@ -230,6 +235,6 @@ private:
+ extern Atom wmProtocols, wmDeleteWindow, wmTakeFocus;
+ extern Atom xaTIMESTAMP, xaTARGETS, xaSELECTION_TIME, xaSELECTION_STRING;
+ extern Atom xaCLIPBOARD;
+-extern Atom xaTEXT, xaCOMPOUND_TEXT, xaUTF8_STRING;
++extern Atom xaTEXT, xaCOMPOUND_TEXT, xaUTF8_STRING, xaTEXT_HTML;
+ 
+ #endif
+--- a/unix/vncconfig/vncExt.c
++++ b/unix/vncconfig/vncExt.c
+@@ -261,6 +261,36 @@ Bool XVncExtGetClientCutText(Display* dp
+   return True;
+ }
+ 
++/* WWS: the HTML version of the client clipboard, empty if none */
++Bool XVncExtGetClientCutHTML(Display* dpy, char** str, int* len)
++{
++  xVncExtGetClientCutTextReq* req;
++  xVncExtGetClientCutTextReply rep;
++
++  if (!checkExtension(dpy)) return False;
++
++  LockDisplay(dpy);
++  GetReq(VncExtGetClientCutText, req);
++  req->reqType = codes->major_opcode;
++  req->vncExtReqType = X_VncExtGetClientCutHTML;
++  if (!_XReply(dpy, (xReply *)&rep, 0, xFalse)) {
++    UnlockDisplay(dpy);
++    SyncHandle();
++    return False;
++  }
++  UnlockDisplay(dpy);
++  SyncHandle();
++  *len = rep.textLen;
++  *str = (char*) Xmalloc (*len+1);
++  if (!*str) {
++    _XEatData(dpy, (*len+1)&~1);
++    return False;
++  }
++  _XReadPad(dpy, *str, *len);
++  (*str)[*len] = 0;
++  return True;
++}
++
+ Bool XVncExtSelectInput(Display* dpy, Window w, int mask)
+ {
+   xVncExtSelectInputReq* req;
+--- a/unix/vncconfig/vncExt.h
++++ b/unix/vncconfig/vncExt.h
+@@ -32,6 +32,9 @@ extern "C" {
+ #define X_VncExtConnect 7
+ #define X_VncExtGetQueryConnect 8
+ #define X_VncExtApproveConnect 9
++/* WWS: HTML version of the client clipboard, same request and reply
++ * as X_VncExtGetClientCutText */
++#define X_VncExtGetClientCutHTML 10
+ 
+ #define VncExtClientCutTextNotify 0
+ #define VncExtSelectionChangeNotify 1
+@@ -53,6 +56,7 @@ char** XVncExtListParams(Display* dpy, i
+ void XVncExtFreeParamList(char** list);
+ Bool XVncExtSetServerCutText(Display* dpy, const char* str, int len);
+ Bool XVncExtGetClientCutText(Display* dpy, char** str, int* len);
++Bool XVncExtGetClientCutHTML(Display* dpy, char** str, int* len);
+ Bool XVncExtSelectInput(Display* dpy, Window w, int mask);
+ Bool XVncExtConnect(Display* dpy, const char* hostAndPort);
+ Bool XVncExtGetQueryConnect(Display* dpy, char** addr,
+--- a/unix/vncconfig/vncconfig.cxx
++++ b/unix/vncconfig/vncconfig.cxx
+@@ -89,6 +89,7 @@ class VncConfigWindow : public TXWindow,
+ public:
+   VncConfigWindow(Display* dpy)
+     : TXWindow(dpy, 300, 100), cutText(0), cutTextLen(0),
++      cutHTML(0), cutHTMLLen(0),
+       acceptClipboard(dpy, "Accept clipboard from viewers", this, false, this),
+       setPrimaryCB(dpy, "Also set primary selection",
+                       this, false, this),
+@@ -140,6 +141,7 @@ public:
+         if (cutText)
+           XFree(cutText);
+         cutText = 0;
++        fetchCutHTML();
+         if (XVncExtGetClientCutText(dpy, &cutText, &cutTextLen)) {
+           vlog.debug("Got client cut text: '%.*s%s'",
+                      cutTextLen<9?cutTextLen:8, cutText,
+@@ -203,12 +205,71 @@ public:
+     return cutText;
+   }
+ 
++  // An older Xvnc does not know X_VncExtGetClientCutHTML; its
++  // BadRequest must not end vncconfig
++  static bool requestFailed;
++  static int ignoreError(Display*, XErrorEvent*) {
++    requestFailed = true;
++    return 0;
++  }
++
++  void fetchCutHTML()
++  {
++    if (cutHTML)
++      XFree(cutHTML);
++    cutHTML = 0;
++    cutHTMLLen = 0;
++
++    XSync(dpy, False);
++    requestFailed = false;
++    XErrorHandler old = XSetErrorHandler(ignoreError);
++    char* html = 0;
++    int len = 0;
++    Bool ok = XVncExtGetClientCutHTML(dpy, &html, &len);
++    XSync(dpy, False);
++    XSetErrorHandler(old);
++
++    if (!ok || requestFailed || len <= 0) {
++      if (html)
++        XFree(html);
++      return;
++    }
++
++    // Without INCR the property must fit into one request
++    long maxBytes = XExtendedMaxRequestSize(dpy);
++    if (maxBytes == 0)
++      maxBytes = XMaxRequestSize(dpy);
++    maxBytes = maxBytes * 4 - 1024;
++    if (len > maxBytes) {
++      vlog.debug("HTML clipboard too large for one request (%d bytes)", len);
++      XFree(html);
++      return;
++    }
++
++    cutHTML = html;
++    cutHTMLLen = len;
++    vlog.debug("Got client cut HTML (%d bytes)", len);
++  }
++
++  Atom selectionExtraTarget()
++  {
++    return cutHTML ? xaTEXT_HTML : None;
++  }
++
+   // The cut text is Latin-1 (RFB): as UTF8_STRING converted, as
+   // COMPOUND_TEXT the same bytes (its default sets are ASCII and
+   // Latin-1), only C1 controls are not allowed there.
+   bool selectionRequest(Window requestor, Atom selection, Atom property,
+                         Atom target)
+   {
++    if (target == xaTEXT_HTML) {
++      if (!cutHTML)
++        return false;
++      XChangeProperty(dpy, requestor, property, xaTEXT_HTML, 8,
++                      PropModeReplace, (const unsigned char*)cutHTML,
++                      cutHTMLLen);
++      return true;
++    }
+     if (!cutText)
+       return false;
+     if (target == xaUTF8_STRING) {
+@@ -319,6 +380,9 @@ public:
+ private:
+   char* cutText;
+   int cutTextLen;
++  // HTML version of the client clipboard (WWS backport), 0 if none
++  char* cutHTML;
++  int cutHTMLLen;
+   char* selection[2];
+   int selectionLen[2];
+   TXCheckbox acceptClipboard, setPrimaryCB, sendClipboard, sendPrimaryCB;
+@@ -359,6 +423,8 @@ void removeArgs(int* argc, char** argv,
+   *argc -= n;
+ }
+ 
++bool VncConfigWindow::requestFailed = false;
++
+ int main(int argc, char** argv)
+ {
+   programName = argv[0];
+--- a/unix/xserver/hw/vnc/XserverDesktop.cc
++++ b/unix/xserver/hw/vnc/XserverDesktop.cc
+@@ -947,6 +947,11 @@ void XserverDesktop::pointerEvent(const
+   vncPointerButtonAction(buttonMask);
+ }
+ 
++void XserverDesktop::clientCutHTML(const char* str, int len)
++{
++  vncClientCutHTML(str, len);
++}
++
+ void XserverDesktop::clientCutText(const char* str, int len)
+ {
+   vncClientCutText(str, len);
+--- a/unix/xserver/hw/vnc/XserverDesktop.h
++++ b/unix/xserver/hw/vnc/XserverDesktop.h
+@@ -106,6 +106,7 @@ public:
+   virtual void pointerEvent(const rfb::Point& pos, int buttonMask);
+   virtual void keyEvent(rdr::U32 key, bool down);
+   virtual void clientCutText(const char* str, int len);
++  virtual void clientCutHTML(const char* str, int len);
+   virtual rfb::Point getFbSize() { return rfb::Point(width(), height()); }
+   virtual unsigned int setScreenLayout(int fb_width, int fb_height,
+                                        const rfb::ScreenSet& layout);
+--- a/unix/xserver/hw/vnc/vncExt.c
++++ b/unix/xserver/hw/vnc/vncExt.c
+@@ -54,6 +54,10 @@ int vncNoClipboard = 0;
+ 
+ static char* clientCutText = NULL;
+ static int clientCutTextLen = 0;
++/* WWS: HTML version of the client clipboard (UTF-8), set right before
++ * the text by vncClientCutHTML() */
++static char* clientCutHTML = NULL;
++static int clientCutHTMLLen = 0;
+ 
+ static struct VncInputSelect* vncInputSelectHead = NULL;
+ 
+@@ -121,6 +125,25 @@ int vncNotifyQueryConnect(void)
+   return count;
+ }
+ 
++void vncClientCutHTML(const char* str, int len)
++{
++  free(clientCutHTML);
++  clientCutHTML = NULL;
++  clientCutHTMLLen = 0;
++
++  if (str == NULL || len <= 0)
++    return;
++
++  clientCutHTML = malloc(len);
++  if (clientCutHTML == NULL) {
++    ErrorF("Could not allocate HTML clipboard buffer\n");
++    return;
++  }
++
++  memcpy(clientCutHTML, str, len);
++  clientCutHTMLLen = len;
++}
++
+ void vncClientCutText(const char* str, int len)
+ {
+   xVncExtClientCutTextNotifyEvent ev;
+@@ -468,6 +491,47 @@ static int SProcVncExtGetClientCutText(C
+   return ProcVncExtGetClientCutText(client);
+ }
+ 
++static int ProcVncExtGetClientCutHTML(ClientPtr client)
++{
++  xVncExtGetClientCutTextReply rep;
++
++  REQUEST_SIZE_MATCH(xVncExtGetClientCutTextReq);
++
++  rep.type = X_Reply;
++  rep.length = (clientCutHTMLLen + 3) >> 2;
++  rep.sequenceNumber = client->sequence;
++  rep.textLen = clientCutHTMLLen;
++  if (client->swapped) {
++#if XORG < 112
++    int n;
++    swaps(&rep.sequenceNumber, n);
++    swapl(&rep.length, n);
++    swapl(&rep.textLen, n);
++#else
++    swaps(&rep.sequenceNumber);
++    swapl(&rep.length);
++    swapl(&rep.textLen);
++#endif
++  }
++  WriteToClient(client, sizeof(xVncExtGetClientCutTextReply), (char *)&rep);
++  if (clientCutHTML)
++    WriteToClient(client, clientCutHTMLLen, clientCutHTML);
++  return (client->noClientException);
++}
++
++static int SProcVncExtGetClientCutHTML(ClientPtr client)
++{
++  REQUEST(xVncExtGetClientCutTextReq);
++#if XORG < 112
++  register char n;
++  swaps(&stuff->length, n);
++#else
++  swaps(&stuff->length);
++#endif
++  REQUEST_SIZE_MATCH(xVncExtGetClientCutTextReq);
++  return ProcVncExtGetClientCutHTML(client);
++}
++
+ static int ProcVncExtSelectInput(ClientPtr client)
+ {
+   struct VncInputSelect** nextPtr;
+@@ -675,6 +739,8 @@ static int ProcVncExtDispatch(ClientPtr
+     return ProcVncExtSetServerCutText(client);
+   case X_VncExtGetClientCutText:
+     return ProcVncExtGetClientCutText(client);
++  case X_VncExtGetClientCutHTML:
++    return ProcVncExtGetClientCutHTML(client);
+   case X_VncExtSelectInput:
+     return ProcVncExtSelectInput(client);
+   case X_VncExtConnect:
+@@ -704,6 +770,8 @@ static int SProcVncExtDispatch(ClientPtr
+     return SProcVncExtSetServerCutText(client);
+   case X_VncExtGetClientCutText:
+     return SProcVncExtGetClientCutText(client);
++  case X_VncExtGetClientCutHTML:
++    return SProcVncExtGetClientCutHTML(client);
+   case X_VncExtSelectInput:
+     return SProcVncExtSelectInput(client);
+   case X_VncExtConnect:
+--- a/unix/xserver/hw/vnc/vncExtInit.h
++++ b/unix/xserver/hw/vnc/vncExtInit.h
+@@ -43,6 +43,7 @@ int vncAddExtension(void);
+ int vncNotifyQueryConnect(void);
+ 
+ void vncClientCutText(const char* str, int len);
++void vncClientCutHTML(const char* str, int len);
+ 
+ // vncExtInit.cc
+ extern void* vncFbptr[];
