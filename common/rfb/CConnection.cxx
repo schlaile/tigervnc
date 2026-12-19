@@ -701,13 +701,16 @@ void CConnection::setLEDState(unsigned int state)
 
 void CConnection::clipboardCaps(uint32_t flags, const uint32_t* lengths)
 {
-  int i;
+  int i, num;
   uint32_t sizes[] = { 0, 0 };
 
   vlog.debug("Got server clipboard capabilities:");
+  num = 0;
   for (i = 0;i < 16;i++) {
     if (flags & (1 << i)) {
       const char *type;
+      // Lengths are only given for the formats that are set
+      uint32_t length = lengths[num++];
 
       switch (1 << i) {
         case clipboardUTF8:
@@ -730,11 +733,11 @@ void CConnection::clipboardCaps(uint32_t flags, const uint32_t* lengths)
           continue;
       }
 
-      if (lengths[i] == 0)
+      if (length == 0)
         vlog.debug("    %s (only notify)", type);
       else {
         vlog.debug("    %s (automatically send up to %s)",
-                   type, core::iecPrefix(lengths[i], "B").c_str());
+                   type, core::iecPrefix(length, "B").c_str());
       }
     }
   }
