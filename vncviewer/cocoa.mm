@@ -270,3 +270,22 @@ void cocoa_set_cursor_pos(int x, int y)
   new_pos.y = y;
   CGWarpMouseCursorPosition(new_pos);
 }
+
+bool cocoa_clipboard_has_html()
+{
+  NSPasteboard *pb = [NSPasteboard generalPasteboard];
+  return [pb availableTypeFromArray:@[NSPasteboardTypeHTML]] != nil;
+}
+
+bool cocoa_clipboard_get_html(std::string* html)
+{
+  NSPasteboard *pb = [NSPasteboard generalPasteboard];
+  NSString *str = [pb stringForType:NSPasteboardTypeHTML];
+  if (str == nil)
+    return false;
+  const char *utf8 = [str UTF8String];
+  if (utf8 == nullptr)
+    return false;
+  html->assign(utf8);
+  return !html->empty();
+}

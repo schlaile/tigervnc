@@ -23,6 +23,7 @@ add_executable(vncviewer
   PlatformPixelBuffer.cxx
   Viewport.cxx
   parameters.cxx
+  clipboardhtml.cxx
   touch.cxx
   MonitorIndicesParameter.cxx
   vncviewer.cxx)

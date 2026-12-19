@@ -57,6 +57,7 @@
 #include "vncviewer.h"
 
 #include "PlatformPixelBuffer.h"
+#include "clipboardhtml.h"
 
 #include <FL/fl_draw.H>
 #include <FL/fl_ask.H>
@@ -421,6 +422,8 @@ void Viewport::resize(int x, int y, int w, int h)
 int Viewport::handle(int event)
 {
   std::string filtered;
+  std::string html;
+  bool haveHTML;
   int buttonMask, wheelMask;
 
   switch (event) {
@@ -442,8 +445,18 @@ int Viewport::handle(int event)
 
     vlog.debug("Sending clipboard data (%d bytes)", (int)filtered.size());
 
+    html.clear();
+    haveHTML = false;
+    if (cc->clipboardHTMLRequested() && (clipboardSource == 1)) {
+      haveHTML = clipboard_get_html(&html);
+      if (haveHTML)
+        vlog.debug("Including HTML clipboard data (%d bytes)",
+                   (int)html.size());
+    }
+
     try {
-      cc->sendClipboardData(filtered.c_str());
+      cc->sendClipboardData(filtered.c_str(),
+                            haveHTML ? html.c_str() : nullptr);
     } catch (std::exception& e) {
       vlog.error("%s", e.what());
       abort_connection_unexpected(this->cc->getServerName(), e);
@@ -621,7 +634,8 @@ void Viewport::handleClipboardChange(int source, void *data)
 
   vlog.debug("Local clipboard changed, notifying server");
   try {
-    self->cc->announceClipboard(true);
+    self->cc->announceClipboard(true,
+                                (source == 1) && clipboard_has_html());
   } catch (std::exception& e) {
     vlog.error("%s", e.what());
     abort_connection_unexpected(self->cc->getServerName(), e);
@@ -641,7 +655,8 @@ void Viewport::flushPendingClipboard()
 
     vlog.debug("Focus regained after local clipboard change, notifying server");
     try {
-      cc->announceClipboard(true);
+      cc->announceClipboard(true,
+                            (clipboardSource == 1) && clipboard_has_html());
     } catch (std::exception& e) {
       vlog.error("%s", e.what());
       abort_connection_unexpected(cc->getServerName(), e);
